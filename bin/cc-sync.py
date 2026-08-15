@@ -16,9 +16,26 @@ two things the app loses along the way:
    enforces transcript titles onto pointers and restores them when the app
    clobbers a pointer with stale state (detected via a backwards
    lastActivityAt).
- - ARCHIVE STATE. isArchived lives only in the pointer. Manual flips are
-   pinned in a state file and always win; an optional 24h auto-sweep tidies
-   chats the user never touched.
+ - ARCHIVE STATE. isArchived lives only in the pointer, so it is the first
+   thing lost when a pointer is rewritten, duplicated, or rebuilt.
+
+The archive rules, in order of authority:
+
+ 1. ACTIVITY IS THE LAST RECORD IN THE TRANSCRIPT, NEVER THE FILE MTIME.
+    Transcript files get touched without being written — an account switch
+    restamped 7 of them here while their newest message was 15h old. Every
+    liveness decision reads the timestamp of the last record inside the
+    file, plus the pointer's own lastActivityAt/lastFocusedAt.
+ 2. THE SWEEP ONLY ARCHIVES. A chat leaves the archive when the user says
+    so, never because a file looked fresh.
+ 3. ARCHIVING IS ALWAYS HONORED; UNARCHIVING MUST SHOW USER INTENT — new
+    activity or a focus bump. An unexplained unarchive is restored when it
+    arrives on a stale write (backwards lastActivityAt) or as part of a
+    mass flip (>= MASS_UNARCHIVE chats at once), which is what an app
+    clobber looks like and what a human never does.
+ 4. CC-SYNC'S OWN GUESSES NEVER STICK. A pointer it recovered is re-derived
+    every run until the app or the user takes ownership of it, so a wrong
+    guess self-heals instead of squatting in the sidebar forever.
 
 Config: ~/.config/cc-sync/config.json   (auto-generated on first run)
 State:  ~/.local/state/cc-sync/state.json
@@ -28,7 +45,7 @@ Runs from LaunchAgent com.cc-sync.session-registry (WatchPaths + every 15
 min). Idempotent; safe to run by hand any time (`cc-sync-now`). Verify the
 whole chain with `verify-cc-session-sync`.
 """
-import json, os, glob, sys, time, datetime
+import json, os, glob, re, sys, time, datetime
 
 HOME = os.path.expanduser('~')
 SESSIONS = os.path.join(HOME, 'Library/Application Support/Claude/claude-code-sessions')
@@ -37,8 +54,11 @@ CONFIG = os.path.join(HOME, '.config/cc-sync/config.json')
 STATE_DIR = os.path.join(HOME, '.local/state/cc-sync')
 STATE = os.path.join(STATE_DIR, 'state.json')
 LOG = os.path.join(STATE_DIR, 'sync.log')
-ACTIVE_WINDOW_S = 24 * 3600
-LIVE_GRACE_S = 5 * 60
+ACTIVE_WINDOW_S = 24 * 3600   # sweep: tidy chats idle longer than this
+RECOVER_ACTIVE_S = 3600       # recovery: only a chat this fresh returns to the sidebar
+LIVE_GRACE_S = 5 * 60         # newer than this: the app will write its own pointer
+MASS_UNARCHIVE = 3            # this many unexplained unarchives at once = app clobber
+TS_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
 
 changes = []
 
@@ -99,6 +119,7 @@ def load_config():
 CFG = load_config()
 CANON = os.path.join(SESSIONS, CFG['canonical_account'], CFG['canonical_org'])
 EXCLUDE_ACCOUNTS = set(CFG.get('exclude_accounts', []))
+RECOVER_S = CFG.get('recover_active_window_s', RECOVER_ACTIVE_S)
 
 def merge_and_link():
     if not os.path.isdir(CANON):
@@ -179,20 +200,29 @@ def transcript_index():
                     idx[sid] = (full, m)
     return idx
 
-def custom_title_index(tindex, tcache):
-    """sid -> latest customTitle from the transcript. mtime-cached so the
-    (potentially multi-GB) transcript corpus is only rescanned on change."""
-    out = {}
+def scan_transcripts(tindex, tcache):
+    """One cached pass per transcript -> (custom titles, real activity).
+
+    Activity is the timestamp of the LAST record in the file, not the file's
+    mtime: transcripts get restamped by things that write nothing (an account
+    switch restamped 15h-old chats here), and a lying mtime is what dragged
+    dead chats back into the sidebar. A file with no parseable timestamp
+    reports no activity — unknown means idle, never fresh."""
+    ctitles, activity = {}, {}
     for sid, (tp, m) in tindex.items():
         c = tcache.get(sid)
-        if c and c.get('m') == m:
+        if c and c.get('m') == m and 'ts' in c:
             if c.get('ct'):
-                out[sid] = c['ct']
+                ctitles[sid] = c['ct']
+            if c['ts']:
+                activity[sid] = c['ts']
             continue
-        ct = None
+        ct, last_line = None, None
         try:
             with open(tp, errors='ignore') as fh:
                 for line in fh:
+                    if '"timestamp"' in line:
+                        last_line = line
                     if '"custom-title"' not in line:
                         continue
                     try:
@@ -203,21 +233,44 @@ def custom_title_index(tindex, tcache):
                         ct = j['customTitle']  # keep the LAST one
         except Exception:
             continue
-        tcache[sid] = {'m': m, 'ct': ct}
+        ts = 0
+        if last_line:
+            hit = TS_RE.search(last_line)
+            if hit:
+                try:
+                    ts = datetime.datetime.fromisoformat(
+                        hit.group(1).replace('Z', '+00:00')).timestamp()
+                except Exception:
+                    ts = 0
+        tcache[sid] = {'m': m, 'ct': ct, 'ts': ts}
         if ct:
-            out[sid] = ct
+            ctitles[sid] = ct
+        if ts:
+            activity[sid] = ts
     for sid in list(tcache):
         if sid not in tindex:
             del tcache[sid]
-    return out
+    return ctitles, activity
 
-def recover_orphans(ptrs, tindex, ctitles, dead):
+def touched_at(j, activity):
+    """Newest evidence a human was in this chat: a message in the transcript,
+    or the app's own record of activity/focus. Seconds since the epoch."""
+    return max(activity.get(j.get('cliSessionId'), 0),
+               j.get('lastActivityAt', 0) / 1000.0,
+               j.get('lastFocusedAt', 0) / 1000.0)
+
+def recover_orphans(ptrs, tindex, ctitles, activity, dead):
+    """Give a sidebar entry back to a chat whose pointer vanished.
+
+    Recovery restores the chat's existence, not its sidebar slot: it comes
+    back ARCHIVED unless it is genuinely fresh. Guessing "active" from a
+    stale file is how 33 dead chats once reappeared as live ones."""
     now = time.time()
     pointed = {j.get('cliSessionId') for j in ptrs.values()}
     for sid, (tp, m) in tindex.items():
         if sid in pointed or sid in dead:
             continue
-        age = now - m
+        age = now - activity.get(sid, 0)
         if age < LIVE_GRACE_S:
             continue  # likely live; the app will flush its own pointer
         renamed = sid in ctitles
@@ -264,15 +317,17 @@ def recover_orphans(ptrs, tindex, ctitles, dead):
             title, tsrc = ctitles[sid], 'user'
         else:
             title, tsrc = first_user.split('\n')[0][:60], 'generated'
+        seen = int((activity.get(sid) or m) * 1000)
+        archived = age > RECOVER_S
         ptr = {
             'sessionId': f'local_{sid}',
             'cliSessionId': sid,
             'cwd': cwd or os.path.dirname(tp),
             'originCwd': cwd or '',
-            'lastFocusedAt': int(m * 1000),
-            'createdAt': int(created or m * 1000),
-            'lastActivityAt': int(m * 1000),
-            'isArchived': age > ACTIVE_WINDOW_S,
+            'lastFocusedAt': seen,
+            'createdAt': int(created or seen),
+            'lastActivityAt': seen,
+            'isArchived': archived,
             'title': title,
             'titleSource': tsrc,
             'handAuthored': True,
@@ -280,9 +335,13 @@ def recover_orphans(ptrs, tindex, ctitles, dead):
         if branch:
             ptr['branch'] = branch
         write_ptr(os.path.join(CANON, f'local_{sid}.json'), ptr)
-        log(f'recovered orphan {sid} ({title[:40]!r})')
+        log(f'recovered orphan {sid} ({title[:40]!r}) '
+            f'{"archived" if archived else "active"}')
 
 def dedupe(ptrs):
+    """One chat, one pointer. A second pointer for the same cliSessionId is a
+    resurrection route — it arrives with isArchived reset — so the newest
+    survives, carrying any user title, and the rest are removed."""
     by_cli = {}
     for f, j in ptrs.items():
         cid = j.get('cliSessionId')
@@ -291,25 +350,31 @@ def dedupe(ptrs):
     for cid, group in by_cli.items():
         if len(group) < 2:
             continue
-        app_written = [g for g in group if not g[1].get('handAuthored')]
-        if app_written:
-            for f, j in group:
-                if j.get('handAuthored'):
-                    if j.get('titleSource') == 'user':
-                        kf, kj = app_written[0]
-                        if kj.get('titleSource') != 'user':
-                            kj['title'] = j['title']
-                            kj['titleSource'] = 'user'
-                            write_ptr(kf, kj)
-                            log(f'carried user title to surviving pointer for {cid}')
-                    os.remove(f)
-                    del ptrs[f]
-                    log(f'deduped hand-authored pointer for {cid}')
+        group.sort(key=lambda g: (not g[1].get('handAuthored'),
+                                  g[1].get('lastActivityAt', 0)))
+        kf, kj = group[-1]
+        user_title = next((j['title'] for f, j in group
+                           if j.get('titleSource') == 'user' and j.get('title')), None)
+        if user_title and kj.get('title') != user_title:
+            kj['title'] = user_title
+            kj['titleSource'] = 'user'
+            write_ptr(kf, kj)
+            log(f'carried user title to surviving pointer for {cid}')
+        for f, j in group[:-1]:
+            os.remove(f)
+            del ptrs[f]
+            log(f'deduped {"hand-authored" if j.get("handAuthored") else "duplicate"} '
+                f'pointer for {cid}')
 
-def reconcile(ptrs, ctitles, state):
-    """Pin renames + manual archive flips; enforce pins; detect stale app
-    clobbers via a backwards lastActivityAt."""
+def reconcile(ptrs, ctitles, activity, state):
+    """Pin renames and archive intent; undo the app's clobbers.
+
+    Archiving is always the user's call. Unarchiving needs evidence — new
+    activity or a focus bump — because the app resets isArchived whenever it
+    rewrites a pointer from stale memory, and that is what puts dead chats
+    back in the sidebar."""
     sess = state['sessions']
+    unexplained = []
     for f, j in ptrs.items():
         cid = j.get('cliSessionId')
         if not cid:
@@ -317,6 +382,7 @@ def reconcile(ptrs, ctitles, state):
         s = sess.setdefault(cid, {})
         dirty = False
         la = j.get('lastActivityAt', 0)
+        lf = j.get('lastFocusedAt', 0)
         stale_write = la < s.get('la', 0)  # app rewrote from stale memory
         ct = ctitles.get(cid)
         # "new" only when a DIFFERENT value was recorded before — a ct seen
@@ -346,59 +412,81 @@ def reconcile(ptrs, ctitles, state):
 
         # --- archive pin ---
         cur = bool(j.get('isArchived', False))
-        if 'archived' not in s:
+        prev = s.get('archived')
+        if prev is None:
             s['archived'] = cur
             s['archivedBy'] = 'observed'
-        elif cur != s['archived']:
-            if stale_write and s.get('archivedBy') == 'manual':
-                j['isArchived'] = s['archived']  # clobber: restore intent
-                dirty = True
-                log(f'restored manual {"archive" if s["archived"] else "unarchive"} of {j.get("title", "?")[:40]!r}')
-            else:
-                s['archived'] = cur
+        elif cur != prev:
+            if cur:
+                s['archived'] = True   # archiving is always the user's call
                 s['archivedBy'] = 'manual'
-                log(f'pinned manual {"archive" if cur else "unarchive"} of {j.get("title", "?")[:40]!r}')
+                log(f'pinned manual archive of {j.get("title", "?")[:40]!r}')
+            elif la > s.get('la', 0) or lf > s.get('lf', 0):
+                s['archived'] = False  # they touched it: a real unarchive
+                s['archivedBy'] = 'manual'
+                log(f'pinned manual unarchive of {j.get("title", "?")[:40]!r}')
+            elif stale_write:
+                j['isArchived'] = True  # clobber written from stale memory
+                dirty = True
+                log(f'restored archive of {j.get("title", "?")[:40]!r} (stale write)')
+            else:
+                unexplained.append((f, j, s))
 
         if la > s.get('la', 0):
             s['la'] = la
+        if lf > s.get('lf', 0):
+            s['lf'] = lf
         if dirty:
             write_ptr(f, j)
 
-def archive_sweep(ptrs, tindex, state):
+    # A human unarchives one chat at a time; the app clobbers in bulk.
+    if len(unexplained) >= MASS_UNARCHIVE:
+        for f, j, s in unexplained:
+            j['isArchived'] = True
+            write_ptr(f, j)
+        log(f'restored archive of {len(unexplained)} chats (mass clobber)')
+    else:
+        for f, j, s in unexplained:
+            s['archived'] = False
+            s['archivedBy'] = 'manual'
+            log(f'pinned manual unarchive of {j.get("title", "?")[:40]!r}')
+
+def archive_sweep(ptrs, activity, state):
+    """Tidy chats nobody has touched. The sweep NEVER unarchives — a chat
+    leaves the archive only when the user says so. Pointers cc-sync recovered
+    are held to the recovery window until the app or the user owns them, so a
+    wrong guess ages out instead of squatting in the sidebar."""
     if not CFG.get('auto_archive', True):
         return
     sess = state['sessions']
-    now_ms = time.time() * 1000
-    cutoff = now_ms - ACTIVE_WINDOW_S * 1000
+    now = time.time()
     for f, j in ptrs.items():
         cid = j.get('cliSessionId')
         s = sess.get(cid, {}) if cid else {}
-        if s.get('archivedBy') == 'manual':
-            continue  # user decided; the sweep never overrides a human
-        tm = tindex.get(cid, (None, 0))[1] * 1000
-        recent = max(j.get('lastActivityAt', 0), tm)
-        want = recent < cutoff
-        if j.get('isArchived', False) != want:
-            j['isArchived'] = want
+        if s.get('archivedBy') == 'manual' or j.get('isArchived', False):
+            continue
+        window = RECOVER_S if j.get('handAuthored') else ACTIVE_WINDOW_S
+        if now - touched_at(j, activity) > window:
+            j['isArchived'] = True
             write_ptr(f, j)
             if cid:
                 s = sess.setdefault(cid, {})
-                s['archived'] = want
+                s['archived'] = True
                 s['archivedBy'] = 'auto'
-            log(f'{"archived" if want else "unarchived"} {j.get("title", "?")[:40]!r}')
+            log(f'archived {j.get("title", "?")[:40]!r}')
 
 def main():
     merge_and_link()
     state = load_state()
     tindex = transcript_index()
-    ctitles = custom_title_index(tindex, state['tcache'])
+    ctitles, activity = scan_transcripts(tindex, state['tcache'])
     dead = deleted_ids()
     ptrs = load_pointers()
-    recover_orphans(ptrs, tindex, ctitles, dead)
+    recover_orphans(ptrs, tindex, ctitles, activity, dead)
     ptrs = load_pointers()
     dedupe(ptrs)
-    reconcile(ptrs, ctitles, state)
-    archive_sweep(ptrs, tindex, state)
+    reconcile(ptrs, ctitles, activity, state)
+    archive_sweep(ptrs, activity, state)
     save_state(state)
     os.makedirs(STATE_DIR, exist_ok=True)
     if changes:

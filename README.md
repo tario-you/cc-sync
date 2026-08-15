@@ -44,13 +44,22 @@ one dir per login. cc-sync:
    pointers, and restores them whenever the app clobbers a pointer with
    stale state (detected by a `lastActivityAt` that went backwards).
 3. **Makes archive choices stick.** Archive state exists only in the
-   pointers, so cc-sync pins your manual archive/unarchive flips in a state
-   file and restores them after clobbers. An optional auto-sweep (on by
+   pointers, so it is the first thing lost when the app rewrites, duplicates
+   or rebuilds one. cc-sync pins every flip in a state file and applies four
+   rules: activity means the timestamp of the last record *inside* the
+   transcript, never the file's mtime (an account switch restamps dead
+   transcripts, which is how archived chats used to reappear); the auto-sweep
+   only ever archives; archiving is always honored, while unarchiving has to
+   show user intent (new activity or a focus bump), so a stale rewrite or a
+   bulk flip is put back; and cc-sync's own guesses never stick — it
+   re-derives them until the app or you take ownership. The sweep (on by
    default; `"auto_archive": false` in the config to disable) archives chats
-   with no activity for 24h — and never touches a chat you flipped yourself.
+   idle for 24h and never touches a chat you flipped yourself.
 4. **Recovers orphaned chats.** CLI sessions that never got a sidebar entry
    are given one, titled from their transcript rename when present, else
-   from the first user message.
+   from the first user message. Recovery restores a chat's existence, not its
+   sidebar slot: it comes back **archived** unless it was active in the last
+   hour (`"recover_active_window_s"` in the config).
 
 Everything is idempotent and runs from a LaunchAgent (on any change to the
 session dirs + every 15 minutes). Sidebar changes made on disk become
@@ -61,10 +70,13 @@ pointers on (re)load.
 
 `verify-cc-session-sync` checks every link: symlink topology, LaunchAgent
 health, plist watch paths, sync idempotency, full rename parity between
-transcripts and pointers, and a round-trip self-test that fabricates a
-renamed + archived chat, simulates the app clobbering it, and asserts both
-survive. Exit 0 means the system is healthy end to end — run it whenever
-something looks off, before debugging by hand.
+transcripts and pointers, and six round-trip self-tests that fabricate chats
+and replay how the app loses state — a stale rewrite over a rename and an
+archive flip, a restamped transcript on a dead chat, an orphan recovered idle
+and an orphan recovered live, a bulk unarchive on an account switch, and a
+deliberate unarchive that must be left alone. Exit 0 means the system is
+healthy end to end — run it whenever something looks off, before debugging by
+hand.
 
 ## Files
 

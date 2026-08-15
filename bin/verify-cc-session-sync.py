@@ -4,12 +4,13 @@
     verify-cc-session-sync            # human output
     verify-cc-session-sync --quiet    # exit code only
 
-Every link in the chain is exercised, including a live round-trip self-test
-that simulates the Claude desktop app clobbering a rename + archive flip and
-asserts the sync restores both. If chat sharing "mysteriously" breaks, run
-this before diagnosing anything by hand.
+Every link in the chain is exercised, including live round-trip self-tests
+that fabricate chats and simulate the ways the Claude desktop app loses
+state: clobbering a rename, clobbering an archive flip, restamping a dead
+transcript so it looks live, and unarchiving in bulk on an account switch.
+If chat sharing "mysteriously" breaks, run this before diagnosing by hand.
 """
-import json, os, glob, subprocess, sys, time, uuid, plistlib
+import json, os, glob, subprocess, sys, time, uuid, plistlib, datetime, shutil
 
 HOME = os.path.expanduser('~')
 SESSIONS = os.path.join(HOME, 'Library/Application Support/Claude/claude-code-sessions')
@@ -19,6 +20,7 @@ SYNC = os.path.join(HOME, '.local/share/cc-sync/cc-sync.py')
 STATE = os.path.join(HOME, '.local/state/cc-sync/state.json')
 PLIST = os.path.join(HOME, 'Library/LaunchAgents/com.cc-sync.session-registry.plist')
 LABEL = 'com.cc-sync.session-registry'
+SELFTEST_PROJ = os.path.join(PROJ, '-cc-sync-selftest')
 LIVE_GRACE_S = 10 * 60
 
 QUIET = '--quiet' in sys.argv
@@ -159,48 +161,165 @@ if broken:
 else:
     ok(f'all {len(ctitles)} transcript renames reflected in pointers (or live-session grace)')
 
+# ---------------------------------------------------------------- self-tests
 say('')
-say('round-trip self-test (simulated app clobber)')
+say('round-trip self-tests (simulated app behavior)')
 
-tid = '00000000-dead-4bed-8000-' + uuid.uuid4().hex[:12]
-tf = os.path.join(CANON, f'local_{tid}.json')
-now_ms = int(time.time() * 1000)
-base = {
-    'sessionId': f'local_{tid}', 'cliSessionId': tid,
-    'cwd': HOME, 'originCwd': HOME,
-    'lastFocusedAt': now_ms, 'createdAt': now_ms, 'lastActivityAt': now_ms,
-    'isArchived': False, 'title': 'verify-selftest-renamed',
-    'titleSource': 'user', 'handAuthored': True,
-}
+def fake_id():
+    return '00000000-dead-4bed-8000-' + uuid.uuid4().hex[:12]
+
+def ptr_path(tid):
+    return os.path.join(CANON, f'local_{tid}.json')
+
+def put_ptr(tid, **over):
+    now_ms = int(time.time() * 1000)
+    j = {
+        'sessionId': f'local_{tid}', 'cliSessionId': tid,
+        'cwd': HOME, 'originCwd': HOME,
+        'lastFocusedAt': now_ms, 'createdAt': now_ms, 'lastActivityAt': now_ms,
+        'isArchived': False, 'title': 'verify-selftest',
+        'titleSource': 'user', 'handAuthored': True,
+    }
+    j.update(over)
+    json.dump(j, open(ptr_path(tid), 'w'), indent=2)
+    return j
+
+def read_ptr(tid):
+    return json.load(open(ptr_path(tid)))
+
+def edit_ptr(tid, **over):
+    j = read_ptr(tid)
+    j.update(over)
+    json.dump(j, open(ptr_path(tid), 'w'), indent=2)
+    return j
+
+def put_transcript(tid, idle_s, renamed=None):
+    """A transcript whose newest record is idle_s old — but whose FILE is
+    stamped right now, exactly as an account switch leaves it."""
+    os.makedirs(SELFTEST_PROJ, exist_ok=True)
+    p = os.path.join(SELFTEST_PROJ, f'{tid}.jsonl')
+    iso = datetime.datetime.utcfromtimestamp(
+        time.time() - idle_s).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+    recs = [{'type': 'user', 'cwd': HOME, 'gitBranch': 'main', 'timestamp': iso,
+             'message': {'role': 'user', 'content': 'cc-sync self-test'}}]
+    if renamed:
+        recs.append({'type': 'custom-title', 'customTitle': renamed, 'timestamp': iso})
+    with open(p, 'w') as fh:
+        for rec in recs:
+            fh.write(json.dumps(rec) + '\n')
+    os.utime(p, None)  # the file looks brand new; its content does not
+    return p
+
+def cleanup(*tids):
+    for tid in tids:
+        try: os.remove(ptr_path(tid))
+        except FileNotFoundError: pass
+    shutil.rmtree(SELFTEST_PROJ, ignore_errors=True)
+    try:
+        s = json.load(open(STATE))
+        for tid in tids:
+            s.get('sessions', s).pop(tid, None)
+            s.get('tcache', {}).pop(tid, None)
+        json.dump(s, open(STATE, 'w'), indent=2)
+    except Exception:
+        pass
+    run_sync()  # settle
+
+# 1. a stale rewrite must not cost a rename or an archive flip
+tid = fake_id()
 try:
-    json.dump(base, open(tf, 'w'), indent=2)
-    run_sync()                           # records the pin
-    j = json.load(open(tf)); j['isArchived'] = True
-    json.dump(j, open(tf, 'w'), indent=2)
-    run_sync()                           # pins the manual archive
-    j = json.load(open(tf))
-    j.update(title='stale generated title', titleSource='generated',
+    now_ms = int(time.time() * 1000)
+    put_ptr(tid, title='verify-selftest-renamed')
+    run_sync()                                    # records the pin
+    edit_ptr(tid, isArchived=True)
+    run_sync()                                    # pins the manual archive
+    edit_ptr(tid, title='stale generated title', titleSource='generated',
              isArchived=False, lastActivityAt=now_ms - 60000)
-    json.dump(j, open(tf, 'w'), indent=2)
     run_sync()
-    j = json.load(open(tf))
+    j = read_ptr(tid)
     if j.get('title') == 'verify-selftest-renamed' and j.get('titleSource') == 'user':
         ok('rename survives a stale app clobber')
     else:
         bad(f'rename NOT restored after clobber (got {j.get("title")!r})')
     if j.get('isArchived') is True:
-        ok('manual archive flip survives a stale app clobber')
+        ok('archive flip survives a stale app clobber')
     else:
-        bad('manual archive flip NOT restored after clobber')
+        bad('archive flip NOT restored after clobber')
 finally:
-    try: os.remove(tf)
-    except FileNotFoundError: pass
-    try:
-        s = json.load(open(STATE))
-        s.get('sessions', s).pop(tid, None)
-        json.dump(s, open(STATE, 'w'), indent=2)
-    except Exception: pass
-    run_sync()  # settle
+    cleanup(tid)
+
+# 2. a restamped transcript must not drag an archived chat back into the sidebar
+tid = fake_id()
+try:
+    old_ms = int((time.time() - 6 * 3600) * 1000)
+    put_transcript(tid, idle_s=6 * 3600)
+    put_ptr(tid, isArchived=True, title='verify-selftest-archived',
+            lastActivityAt=old_ms, lastFocusedAt=old_ms)
+    run_sync(); run_sync()
+    if read_ptr(tid).get('isArchived') is True:
+        ok('archived chat stays archived when its transcript is restamped')
+    else:
+        bad('a touched transcript unarchived a dead chat',
+            'liveness must come from the last record, never the file mtime')
+finally:
+    cleanup(tid)
+
+# 3. a recovered orphan returns archived, not as a live chat
+tid = fake_id()
+try:
+    put_transcript(tid, idle_s=6 * 3600, renamed='verify-selftest-orphan')
+    run_sync()
+    if not os.path.exists(ptr_path(tid)):
+        bad('orphaned chat was never recovered')
+    elif read_ptr(tid).get('isArchived') is True:
+        ok('recovered orphan comes back archived, not in the sidebar')
+    else:
+        bad('recovery put a 6h-idle chat back in the sidebar as active',
+            'only chats fresher than recover_active_window_s come back active')
+finally:
+    cleanup(tid)
+
+# 4. a live orphan does come back to the sidebar
+tid = fake_id()
+try:
+    put_transcript(tid, idle_s=6 * 60, renamed='verify-selftest-live')
+    run_sync()
+    if os.path.exists(ptr_path(tid)) and read_ptr(tid).get('isArchived') is False:
+        ok('recovered orphan with fresh activity comes back active')
+    else:
+        bad('a chat active minutes ago was not restored to the sidebar')
+finally:
+    cleanup(tid)
+
+# 5. a bulk unarchive (what an account switch does) is undone
+tids = [fake_id() for _ in range(3)]
+try:
+    for t in tids:
+        put_ptr(t, isArchived=True, title=f'verify-selftest-mass-{t[-4:]}')
+    run_sync()
+    for t in tids:
+        edit_ptr(t, isArchived=False)
+    run_sync()
+    if all(read_ptr(t).get('isArchived') is True for t in tids):
+        ok('bulk unarchive on an account switch is undone')
+    else:
+        bad('archived chats came back after a bulk app rewrite')
+finally:
+    cleanup(*tids)
+
+# 6. a single deliberate unarchive is honored
+tid = fake_id()
+try:
+    put_ptr(tid, isArchived=True, title='verify-selftest-unarchive')
+    run_sync()
+    edit_ptr(tid, isArchived=False, lastFocusedAt=int(time.time() * 1000) + 5000)
+    run_sync(); run_sync()
+    if read_ptr(tid).get('isArchived') is False:
+        ok('a deliberate unarchive is left alone')
+    else:
+        bad('cc-sync re-archived a chat the user unarchived')
+finally:
+    cleanup(tid)
 
 say('')
 say(f'{passed} ok, {failed} failed')
