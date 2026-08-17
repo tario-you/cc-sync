@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/tario-you/cc-sync/main/install.sh | bash
 #
 # Installs to ~/.local/share/cc-sync, links commands into ~/.local/bin,
-# registers a LaunchAgent (WatchPaths + every 15 min), runs the first sync,
+# registers a LaunchAgent (WatchPaths + every 5 min), runs the first sync,
 # and proves the whole chain with the verifier. Idempotent — rerun any time
 # to upgrade. macOS only (the Claude desktop app's session dir lives in
 # ~/Library/Application Support).
@@ -18,6 +18,7 @@ CONFIG="$HOME/.config/cc-sync/config.json"
 PLIST="$HOME/Library/LaunchAgents/com.cc-sync.session-registry.plist"
 LABEL="com.cc-sync.session-registry"
 SESSIONS="$HOME/Library/Application Support/Claude/claude-code-sessions"
+PROJECTS="$HOME/.claude/projects"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'cc-sync install: %s\n' "$*" >&2; exit 1; }
@@ -26,7 +27,7 @@ die() { printf 'cc-sync install: %s\n' "$*" >&2; exit 1; }
 [ -d "$SESSIONS" ] || die "no Claude desktop session dir at $SESSIONS — install and sign in to the Claude desktop app first"
 
 mkdir -p "$SHARE" "$BIN" "$HOME/.local/state/cc-sync" "$HOME/.config/cc-sync" \
-         "$HOME/Library/LaunchAgents"
+         "$HOME/Library/LaunchAgents" "$PROJECTS"
 
 # --- fetch (or copy, when running from a clone) ---------------------------
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-/dev/null}")" 2>/dev/null && pwd || true)"
@@ -101,9 +102,10 @@ cat > "$PLIST" <<EOF
     <array>
         <string>$SESSIONS</string>
         <string>$CANON</string>
+        <string>$PROJECTS</string>
     </array>
     <key>StartInterval</key>
-    <integer>900</integer>
+    <integer>300</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>ThrottleInterval</key>

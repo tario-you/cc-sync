@@ -95,6 +95,21 @@ try:
     else:
         bad('WatchPaths missing the canonical dir — nested pointer writes will not trigger the job',
             're-run the installer to regenerate the plist')
+    # A chat in a brand-new folder has no pointer until a sync recovers the
+    # orphan; its transcript dir under ~/.claude/projects is the only event
+    # that announces it. Without this path the chat is invisible in every
+    # account's sidebar until the timer fires.
+    if PROJ in wp:
+        ok('WatchPaths cover the CLI projects dir (new chats sync on sight)')
+    else:
+        bad('WatchPaths missing the CLI projects dir — a chat in a new folder stays invisible until the timer fires',
+            're-run the installer to regenerate the plist')
+    interval = pl.get('StartInterval')
+    if isinstance(interval, int) and interval <= 300:
+        ok(f'timer backstop is {interval}s')
+    else:
+        bad(f'StartInterval is {interval}s — the worst-case invisible window is that long',
+            're-run the installer to regenerate the plist')
     if pl.get('ProgramArguments', [None, None])[1] == SYNC and os.path.isfile(SYNC):
         ok('plist points at an existing sync script')
     else:

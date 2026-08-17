@@ -62,7 +62,10 @@ one dir per login. cc-sync:
    hour (`"recover_active_window_s"` in the config).
 
 Everything is idempotent and runs from a LaunchAgent (on any change to the
-session dirs + every 15 minutes). Sidebar changes made on disk become
+session dirs, the canonical dir, or `~/.claude/projects` — a chat started in
+a new folder has no pointer until a sync recovers it, and its transcript dir
+is the only event that announces it — plus every 5 minutes as a backstop).
+Sidebar changes made on disk become
 visible when you switch accounts or restart the app — the app only re-reads
 pointers on (re)load.
 

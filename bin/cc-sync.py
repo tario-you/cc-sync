@@ -41,8 +41,9 @@ Config: ~/.config/cc-sync/config.json   (auto-generated on first run)
 State:  ~/.local/state/cc-sync/state.json
 Log:    ~/.local/state/cc-sync/sync.log
 
-Runs from LaunchAgent com.cc-sync.session-registry (WatchPaths + every 15
-min). Idempotent; safe to run by hand any time (`cc-sync-now`). Verify the
+Runs from LaunchAgent com.cc-sync.session-registry (WatchPaths on the sessions
+dir, the canonical dir, and ~/.claude/projects, + every 5 min as a backstop).
+Idempotent; safe to run by hand any time (`cc-sync-now`). Verify the
 whole chain with `verify-cc-session-sync`.
 """
 import json, os, glob, re, sys, time, datetime
